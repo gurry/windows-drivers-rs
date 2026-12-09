@@ -26,10 +26,8 @@ paste.workspace = true
 bitflags.workspace = true
 
 [features]
-# Select exactly one tracing mode; WPP's default user mode is disabled by the
-# workspace dependency so kernel-mode builds do not enable both modes.
+# Kernel-mode tracing is opt-in; otherwise WPP uses user-mode APIs.
 kernel_mode = ["wpp/kernel_mode"]
-user_mode = ["wpp/user_mode"]
 ifr = ["wpp/ifr"]
 
 
