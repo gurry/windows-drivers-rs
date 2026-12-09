@@ -8,6 +8,10 @@ use quote::quote;
 use syn::{Error, Ident, ItemFn, ItemStruct, Token, meta::parser, parse::Parse, parse_macro_input};
 
 /// A procedural macro used to mark the entry point of a WDF driver
+///
+/// A nonempty `trace_providers(...)` enables the `wpp_tracing` module generated
+/// by `wpp_control_guids!`. All declared providers initialize before the safe
+/// entry point and clean up on entry failure or driver unload.
 #[proc_macro_attribute]
 pub fn driver_entry(args: TokenStream, input: TokenStream) -> TokenStream {
     const TRACE_PROVIDERS_ATTR_NAME: &str = "trace_providers";
@@ -32,53 +36,15 @@ pub fn driver_entry(args: TokenStream, input: TokenStream) -> TokenStream {
 
     parse_macro_input!(args with attr_parser);
 
-    let (wpp_cleanup_param, ifr_block) = if trace_provider_paths.is_empty() {
-        (quote! { None }, quote! {})
-    } else {
-        // Cleanup: provider clean_up in reverse order, then IFR cleanup
-        let cleanup_calls: Vec<proc_macro2::TokenStream> = trace_provider_paths
-            .iter()
-            .rev()
-            .map(|p| quote! { #p::clean_up(); })
-            .collect();
-
-        let cleanup_fn = quote! {
-            fn __wpp_cleanup() {
-                #(#cleanup_calls)*
-                __wpp_ifr::cleanup();
-            }
-            Some(__wpp_cleanup as fn())
-        };
-
-        // Init block: IFR init first (creates CBs, links, sets GUIDs, starts),
-        // then individual provider inits (ETW registration)
-        let init_calls: Vec<proc_macro2::TokenStream> = trace_provider_paths
-            .iter()
-            .map(|p| quote! { unsafe { #p::init(); } })
-            .collect();
-
-        let ifr = quote! {
-            {
-                // IFR init: create CB array, link, set GUIDs, start auto-log
-                unsafe {
-                    __wpp_ifr::init(
-                        driver as *mut ::wdf::DRIVER_OBJECT as *mut core::ffi::c_void,
-                        registry_path as *const _ as *const core::ffi::c_void,
-                    );
-                }
-                // Provider inits — ETW registration
-                #(#init_calls)*
-            }
-        };
-
-        (cleanup_fn, ifr)
-    };
+    let (wpp_cleanup_param, tracing_init) = driver_entry_tracing(!trace_provider_paths.is_empty());
 
     let mut wrappers: TokenStream = quote! {
-        #[unsafe(link_section = "INIT")]
+        // The `INIT` section only exists in kernel-mode images. The cfg is evaluated
+        // in the driver crate, where `wdk-build` sets it.
+        #[cfg_attr(driver_model__driver_type = "KMDF", unsafe(link_section = "INIT"))]
         #[unsafe(export_name = "DriverEntry")]
         extern "system" fn __driver_entry(driver: &mut ::wdf::DRIVER_OBJECT, registry_path: ::wdf::PCUNICODE_STRING,) -> ::wdf::NTSTATUS {
-            #ifr_block
+            #tracing_init
             let wpp_cleanup = { #wpp_cleanup_param };
             ::wdf::call_safe_driver_entry(driver, registry_path, #safe_driver_entry, wpp_cleanup)
         }
@@ -88,6 +54,64 @@ pub fn driver_entry(args: TokenStream, input: TokenStream) -> TokenStream {
     wrappers.extend(input);
 
     wrappers
+}
+
+fn driver_entry_tracing(enabled: bool) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+    if !enabled {
+        (quote! { None }, quote! {})
+    } else {
+        let cleanup_fn = quote! {
+            fn __wpp_cleanup() {
+                // SAFETY: Called on entry failure or unload after tracing has stopped.
+                unsafe { crate::wpp_tracing::cleanup(); }
+            }
+            Some(__wpp_cleanup as fn())
+        };
+
+        let init = quote! {
+            {
+                // SAFETY: DriverEntry supplies a valid native driver object that
+                // outlives cleanup, and a registry descriptor and buffer valid
+                // during initialization. Entry is serialized and WDF cleans up
+                // before unloading.
+                unsafe {
+                    crate::wpp_tracing::init_driver(
+                        (driver as *mut ::wdf::DRIVER_OBJECT).cast(),
+                        registry_path.cast(),
+                    );
+                }
+            }
+        };
+
+        (cleanup_fn, init)
+    }
+}
+
+#[cfg(test)]
+mod driver_entry_tests {
+    use super::*;
+
+    #[test]
+    fn tracing_uses_raw_pointer_module_lifecycle() {
+        let (cleanup, init) = driver_entry_tracing(true);
+        let cleanup = cleanup.to_string();
+        let init = init.to_string();
+        assert!(init.contains("(driver as * mut :: wdf :: DRIVER_OBJECT) . cast ()"));
+        assert!(init.contains("registry_path . cast ()"));
+        assert!(!init.contains("from_raw"));
+        assert!(init.contains("crate :: wpp_tracing :: init_driver"));
+        assert!(cleanup.contains("unsafe { crate :: wpp_tracing :: cleanup"));
+        assert!(cleanup.contains("Some (__wpp_cleanup as fn ())"));
+        assert!(!init.contains("wpp_init_tracing"));
+        assert!(!cleanup.contains("wpp_cleanup !"));
+    }
+
+    #[test]
+    fn tracing_is_omitted_without_providers() {
+        let (cleanup, init) = driver_entry_tracing(false);
+        assert_eq!(cleanup.to_string(), "None");
+        assert!(init.is_empty());
+    }
 }
 
 /// The attribute used to mark a struct as a framework object context

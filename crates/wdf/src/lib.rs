@@ -8,6 +8,13 @@
 
 extern crate alloc;
 
+#[cfg(all(driver_model__driver_type = "KMDF", not(feature = "kernel_mode")))]
+compile_error!("KMDF drivers require the `kernel_mode` feature of the `wdf` crate");
+
+#[cfg(all(driver_model__driver_type = "UMDF", feature = "kernel_mode"))]
+compile_error!("UMDF drivers must not enable the `kernel_mode` feature of the `wdf` crate");
+
+/// Framework-independent tracing runtime.
 pub extern crate wpp;
 
 #[cfg(any(driver_model__driver_type = "KMDF", driver_model__driver_type = "UMDF"))]
